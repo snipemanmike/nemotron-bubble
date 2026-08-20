@@ -3,11 +3,11 @@
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Local;
+use core::ffi::c_void;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use once_cell::sync::OnceCell;
 use parakeet_rs::{Nemotron, NemotronMode};
-use core::ffi::c_void;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
@@ -22,28 +22,25 @@ use windows_sys::Win32::Foundation::{
     GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap,
-    CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER,
-    DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-    HDC, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
-};
-use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, HBITMAP,
     ReleaseDC, SRCCOPY,
 };
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateFontW,
+    CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW,
+    EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HDC, InvalidateRect, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+};
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
-};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::UI::Controls::SetWindowTheme;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyNameTextW, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -56,20 +53,20 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    CreateIconIndirect, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, ES_AUTOVSCROLL,
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconIndirect, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, ES_AUTOVSCROLL,
     ES_MULTILINE, ES_NOHIDESEL, ES_READONLY, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowRect, HICON, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDI_APPLICATION,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LWA_ALPHA, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SYSKEYDOWN,
-    WM_TIMER, WM_USER, WNDCLASSW,
-    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WM_THEMECHANGED, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    IsWindow, IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOSIZE, SendMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowTextW,
+    ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETFONT, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WM_USER, WNDCLASSW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
@@ -98,7 +95,7 @@ const ANIM_TIMER_ID: usize = 77;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 fps
 
 const SETTINGS_WIDTH: i32 = 700;
-const SETTINGS_HEIGHT: i32 = 792;
+const SETTINGS_HEIGHT: i32 = 848;
 const HISTORY_EDIT_ID: usize = 3001;
 const NEMOTRON_SAMPLE_RATE: f64 = 16_000.0;
 const NEMOTRON_CHUNK_SIZE: usize = 8_960; // 560 ms at 16 kHz.
@@ -119,6 +116,51 @@ const SETTINGS_TOGGLE_FLOATING_BUBBLE: usize = 2009;
 const SETTINGS_TOGGLE_TRAY_WAVEFORM: usize = 2010;
 const SETTINGS_TOGGLE_ENTER_STOPS: usize = 2011;
 const SETTINGS_TOGGLE_SILENCE_STOP: usize = 2012;
+const TARGET_LANGUAGE_MENU_BASE: usize = 4000;
+
+const TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("en-US", "English (United States)"),
+    ("en-GB", "English (United Kingdom)"),
+    ("es-ES", "Spanish (Spain)"),
+    ("es-US", "Spanish (United States)"),
+    ("fr-FR", "French (France)"),
+    ("fr-CA", "French (Canada)"),
+    ("it-IT", "Italian"),
+    ("pt-BR", "Portuguese (Brazil)"),
+    ("pt-PT", "Portuguese (Portugal)"),
+    ("nl-NL", "Dutch"),
+    ("de-DE", "German"),
+    ("tr-TR", "Turkish"),
+    ("ru-RU", "Russian"),
+    ("ar-AR", "Arabic"),
+    ("hi-IN", "Hindi"),
+    ("ja-JP", "Japanese"),
+    ("ko-KR", "Korean"),
+    ("vi-VN", "Vietnamese"),
+    ("uk-UA", "Ukrainian"),
+    ("pl-PL", "Polish"),
+    ("sv-SE", "Swedish"),
+    ("cs-CZ", "Czech"),
+    ("nb-NO", "Norwegian Bokmal"),
+    ("da-DK", "Danish"),
+    ("bg-BG", "Bulgarian"),
+    ("fi-FI", "Finnish"),
+    ("hr-HR", "Croatian"),
+    ("sk-SK", "Slovak"),
+    ("zh-CN", "Chinese (Simplified)"),
+    ("hu-HU", "Hungarian"),
+    ("ro-RO", "Romanian"),
+    ("et-EE", "Estonian"),
+    ("el-GR", "Greek"),
+    ("lt-LT", "Lithuanian"),
+    ("lv-LV", "Latvian"),
+    ("mt-MT", "Maltese"),
+    ("sl-SI", "Slovenian"),
+    ("he-IL", "Hebrew"),
+    ("th-TH", "Thai"),
+    ("nn-NO", "Norwegian Nynorsk"),
+];
 
 static APP: OnceCell<Arc<AppState>> = OnceCell::new();
 static UI_FONT: OnceCell<isize> = OnceCell::new();
@@ -132,7 +174,8 @@ static CURRENT_TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 #[derive(Clone, Debug)]
 enum EngineCommand {
     Preload,
-    Start,
+    SetTargetLanguage(String),
+    Start(String),
     Audio(Vec<f32>),
     Stop,
     Shutdown,
@@ -141,6 +184,7 @@ enum EngineCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct AppSettings {
+    target_language: String,
     start_with_windows: bool,
     preload_model: bool,
     live_type_into_cursor: bool,
@@ -162,6 +206,7 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            target_language: "en-US".to_string(),
             start_with_windows: true,
             preload_model: true,
             // Default to the safe clipboard path: live keystroke injection only behaves
@@ -181,6 +226,68 @@ impl Default for AppSettings {
             paste_delay_ms: 60,
             history_limit: 20,
         }
+    }
+}
+
+fn normalize_target_language(value: &str) -> String {
+    TARGET_LANGUAGES
+        .iter()
+        .find(|(locale, _)| *locale == value)
+        .map(|(locale, _)| (*locale).to_string())
+        .unwrap_or_else(|| "en-US".to_string())
+}
+
+fn target_language_label(locale: &str) -> &'static str {
+    TARGET_LANGUAGES
+        .iter()
+        .find(|(value, _)| *value == locale)
+        .map(|(_, label)| *label)
+        .unwrap_or("English (United States)")
+}
+
+fn target_language_from_menu_id(command: usize) -> Option<&'static str> {
+    let index = command.checked_sub(TARGET_LANGUAGE_MENU_BASE)?;
+    TARGET_LANGUAGES.get(index).map(|(locale, _)| *locale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppSettings, TARGET_LANGUAGE_MENU_BASE, TARGET_LANGUAGES, normalize_target_language,
+        target_language_from_menu_id,
+    };
+
+    #[test]
+    fn normalizes_target_language_values() {
+        assert_eq!(normalize_target_language("en-US"), "en-US");
+        assert_eq!(normalize_target_language("ja-JP"), "ja-JP");
+        assert_eq!(normalize_target_language("auto"), "auto");
+        assert_eq!(normalize_target_language("en"), "en-US");
+        assert_eq!(normalize_target_language("not-a-locale"), "en-US");
+    }
+
+    #[test]
+    fn missing_target_language_uses_default() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+
+        assert_eq!(settings.target_language, "en-US");
+    }
+
+    #[test]
+    fn target_language_menu_ids_match_the_locale_order() {
+        for (index, (locale, _)) in TARGET_LANGUAGES.iter().enumerate() {
+            let menu_id = TARGET_LANGUAGE_MENU_BASE + index;
+
+            assert_eq!(target_language_from_menu_id(menu_id), Some(*locale));
+        }
+        assert_eq!(
+            target_language_from_menu_id(TARGET_LANGUAGE_MENU_BASE - 1),
+            None
+        );
+        assert_eq!(
+            target_language_from_menu_id(TARGET_LANGUAGE_MENU_BASE + TARGET_LANGUAGES.len()),
+            None
+        );
     }
 }
 
@@ -314,11 +421,7 @@ fn main() -> Result<()> {
 fn install_crash_logger() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let line = format!(
-            "[{}] {}\n",
-            Local::now().format("%Y-%m-%d %H:%M:%S"),
-            info
-        );
+        let line = format!("[{}] {}\n", Local::now().format("%Y-%m-%d %H:%M:%S"), info);
         let path = app_data_dir().join("crash.log");
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -331,7 +434,8 @@ fn install_crash_logger() {
 }
 
 fn self_test() -> Result<()> {
-    let (mut model, model_dir) = load_nemotron()?;
+    let settings = load_settings();
+    let (mut model, model_dir) = load_nemotron(&settings.target_language)?;
     model.reset();
     let mode = match model.mode() {
         NemotronMode::EnglishOnly => "English-only",
@@ -345,8 +449,7 @@ fn self_test() -> Result<()> {
 
 fn apply_startup_setting(enabled: bool) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let Ok((run_key, _)) =
-        hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+    let Ok((run_key, _)) = hkcu.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
     else {
         return;
     };
@@ -449,12 +552,32 @@ fn toggle_setting(app: &Arc<AppState>, id: usize) {
     });
 }
 
+fn set_target_language(app: &Arc<AppState>, locale: &str) {
+    let locale = normalize_target_language(locale);
+    let settings = {
+        let mut settings = app
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        settings.target_language = locale.clone();
+        settings.clone()
+    };
+    save_settings(&settings);
+    if !app.recording.load(Ordering::SeqCst) {
+        let _ = app
+            .engine_tx
+            .try_send(EngineCommand::SetTargetLanguage(locale));
+    }
+}
+
 fn load_settings() -> AppSettings {
     let path = settings_path();
-    fs::read_to_string(path)
+    let mut settings = fs::read_to_string(path)
         .ok()
         .and_then(|json| serde_json::from_str::<AppSettings>(&json).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.target_language = normalize_target_language(&settings.target_language);
+    settings
 }
 
 fn save_settings(settings: &AppSettings) {
@@ -895,7 +1018,8 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                 update_ui(&app, |ui| {
                     ui.status = "Loading Nemotron...".to_string();
                 });
-                match load_nemotron() {
+                let settings = settings_snapshot(&app);
+                match load_nemotron(&settings.target_language) {
                     Ok((loaded, path)) => {
                         model = Some(loaded);
                         model_path = path;
@@ -916,16 +1040,18 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                     }
                 }
             }
-            Ok(EngineCommand::Start) => {
+            Ok(EngineCommand::Start(locale)) => {
                 audio_buffer.clear();
+                let mut model_loaded = false;
                 if model.is_none() {
                     update_ui(&app, |ui| {
                         ui.status = "Loading Nemotron model...".to_string();
                     });
-                    match load_nemotron() {
-                        Ok((loaded, path)) => {
-                            model = Some(loaded);
+                    match load_nemotron(&locale) {
+                        Ok((loaded_model, path)) => {
+                            model = Some(loaded_model);
                             model_path = path;
+                            model_loaded = true;
                         }
                         Err(err) => {
                             app.recording.store(false, Ordering::SeqCst);
@@ -941,6 +1067,16 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                 }
 
                 if let Some(model) = model.as_mut() {
+                    if !model_loaded && model.mode() == NemotronMode::Multilingual {
+                        if let Err(err) = model.set_target_lang(&locale) {
+                            app.recording.store(false, Ordering::SeqCst);
+                            update_ui(&app, |ui| {
+                                ui.recording = false;
+                                ui.status = format!("Target language failed: {err}");
+                            });
+                            continue;
+                        }
+                    }
                     model.reset();
                     active = true;
                     update_ui(&app, |ui| {
@@ -950,6 +1086,34 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                         ui.model_dir = model_path.display().to_string();
                     });
                     play_start_sound(&app);
+                }
+            }
+            Ok(EngineCommand::SetTargetLanguage(locale)) => {
+                if !active {
+                    if let Some(model) = model.as_mut() {
+                        if model.mode() == NemotronMode::Multilingual {
+                            match model.set_target_lang(&locale) {
+                                Ok(()) => update_ui(&app, |ui| {
+                                    ui.status = format!(
+                                        "Target language set to {}.",
+                                        target_language_label(&locale)
+                                    );
+                                }),
+                                Err(err) => update_ui(&app, |ui| {
+                                    ui.status = format!("Target language failed: {err}");
+                                }),
+                            }
+                        } else {
+                            update_ui(&app, |ui| {
+                                ui.status =
+                                    "Language saved. English-only model ignores it.".to_string();
+                            });
+                        }
+                    } else {
+                        update_ui(&app, |ui| {
+                            ui.status = "Language saved for the multilingual model.".to_string();
+                        });
+                    }
                 }
             }
             Ok(EngineCommand::Audio(samples)) => {
@@ -1020,7 +1184,8 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                         }
                         let flush_passes = if fast { 0 } else { 3 };
                         for _ in 0..flush_passes {
-                            if let Ok(text) = model.transcribe_chunk(&vec![0.0; NEMOTRON_CHUNK_SIZE])
+                            if let Ok(text) =
+                                model.transcribe_chunk(&vec![0.0; NEMOTRON_CHUNK_SIZE])
                             {
                                 paste_live_tail(&app, &text);
                             }
@@ -1052,10 +1217,8 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
                             } else if settings.copy_final_to_clipboard {
                                 final_status =
                                     match set_clipboard_text(&final_text, hwnd_from_app(&app)) {
-                                        Ok(()) => {
-                                            "Stopped. Final transcript copied to clipboard."
-                                                .to_string()
-                                        }
+                                        Ok(()) => "Stopped. Final transcript copied to clipboard."
+                                            .to_string(),
                                         Err(err) => format!("Clipboard failed: {err}"),
                                     };
                             }
@@ -1088,15 +1251,15 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
     }
 }
 
-fn load_nemotron() -> Result<(Nemotron, PathBuf)> {
+fn load_nemotron(target_language: &str) -> Result<(Nemotron, PathBuf)> {
     let model_dir = find_model_dir()?;
     let mut model = Nemotron::from_pretrained(&model_dir, None)
         .map_err(|err| anyhow!("failed to load {}: {err}", model_dir.display()))?;
 
     if model.mode() == NemotronMode::Multilingual {
         model
-            .set_target_lang("auto")
-            .map_err(|err| anyhow!("failed to set multilingual auto language: {err}"))?;
+            .set_target_lang(target_language)
+            .map_err(|err| anyhow!("failed to set multilingual target language: {err}"))?;
     }
 
     Ok((model, model_dir))
@@ -1182,7 +1345,8 @@ fn start_audio_capture(app: Arc<AppState>) -> Result<cpal::Stream> {
 
     let stream = match input_config.sample_format() {
         cpal::SampleFormat::F32 => {
-            let mut callback = InputCallback::new(channels, sample_rate, recording, tx, app.clone());
+            let mut callback =
+                InputCallback::new(channels, sample_rate, recording, tx, app.clone());
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| callback.push_f32(data),
@@ -1191,7 +1355,8 @@ fn start_audio_capture(app: Arc<AppState>) -> Result<cpal::Stream> {
             )?
         }
         cpal::SampleFormat::I16 => {
-            let mut callback = InputCallback::new(channels, sample_rate, recording, tx, app.clone());
+            let mut callback =
+                InputCallback::new(channels, sample_rate, recording, tx, app.clone());
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| callback.push_i16(data),
@@ -1200,7 +1365,8 @@ fn start_audio_capture(app: Arc<AppState>) -> Result<cpal::Stream> {
             )?
         }
         cpal::SampleFormat::U16 => {
-            let mut callback = InputCallback::new(channels, sample_rate, recording, tx, app.clone());
+            let mut callback =
+                InputCallback::new(channels, sample_rate, recording, tx, app.clone());
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _| callback.push_u16(data),
@@ -1365,7 +1531,8 @@ fn start_recording(app: &Arc<AppState>) {
     remember_target_window(app);
     app.recording.store(true, Ordering::SeqCst);
     app.enter_pending.store(false, Ordering::SeqCst);
-    let _ = app.engine_tx.send(EngineCommand::Start);
+    let locale = settings_snapshot(app).target_language;
+    let _ = app.engine_tx.send(EngineCommand::Start(locale));
     update_ui(app, |ui| {
         ui.recording = true;
         ui.visible = true;
@@ -1390,8 +1557,7 @@ fn remember_target_window(app: &Arc<AppState>) {
         let foreground = GetForegroundWindow();
         let own = hwnd_from_app(app);
         if foreground != null_mut() && foreground != own {
-            app.target_hwnd
-                .store(foreground as isize, Ordering::SeqCst);
+            app.target_hwnd.store(foreground as isize, Ordering::SeqCst);
         }
     }
 }
@@ -1439,7 +1605,11 @@ fn play_stop_sound(app: &Arc<AppState>) {
 fn play_sound_file(path: PathBuf) {
     thread::spawn(move || unsafe {
         let wide = wide_null(&path.display().to_string());
-        PlaySoundW(wide.as_ptr(), null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        PlaySoundW(
+            wide.as_ptr(),
+            null_mut(),
+            SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+        );
     });
 }
 
@@ -1449,9 +1619,12 @@ fn paste_live_tail(app: &Arc<AppState>, text: &str) {
     }
 
     let delay_ms = settings_snapshot(app).paste_delay_ms;
-    if let Err(err) =
-        type_unicode_text(text, hwnd_from_app(app), target_hwnd_from_app(app), delay_ms)
-    {
+    if let Err(err) = type_unicode_text(
+        text,
+        hwnd_from_app(app),
+        target_hwnd_from_app(app),
+        delay_ms,
+    ) {
         update_ui(app, |ui| {
             ui.status = format!("Live typing failed: {err}");
         });
@@ -1642,12 +1815,7 @@ unsafe fn send_enter() -> Result<()> {
 /// Only steals focus back to the target if our own window is currently foreground
 /// (e.g. recording was started from the tray menu); otherwise it types into whatever
 /// already has focus, keeping things snappy with no per-chunk focus flicker.
-fn type_unicode_text(
-    text: &str,
-    owner_hwnd: HWND,
-    target_hwnd: HWND,
-    delay_ms: u64,
-) -> Result<()> {
+fn type_unicode_text(text: &str, owner_hwnd: HWND, target_hwnd: HWND, delay_ms: u64) -> Result<()> {
     if text.trim().is_empty() {
         return Ok(());
     }
@@ -1840,6 +2008,12 @@ fn handle_capture_key(app: &Arc<AppState>, vk: u32) {
 }
 
 fn handle_command(command: usize) {
+    if let Some(locale) = target_language_from_menu_id(command) {
+        if let Some(app) = APP.get() {
+            set_target_language(app, locale);
+        }
+        return;
+    }
     match command {
         IDM_START_STOP => toggle_recording(),
         IDM_SHOW_HIDE => toggle_window_visibility(),
@@ -1995,6 +2169,13 @@ fn handle_settings_click(x: i32, y: i32) {
         return;
     }
 
+    if settings_target_language_rect().contains(x, y) {
+        unsafe {
+            show_target_language_menu(settings_hwnd_from_app(app));
+        }
+        return;
+    }
+
     for id in [
         SETTINGS_TOGGLE_STARTUP,
         SETTINGS_TOGGLE_PRELOAD,
@@ -2077,7 +2258,9 @@ fn advance_waveform(app: &Arc<AppState>) -> f32 {
 }
 
 fn lock_ui(app: &Arc<AppState>) -> std::sync::MutexGuard<'_, UiState> {
-    app.ui.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    app.ui
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ===========================================================================
@@ -2335,7 +2518,16 @@ unsafe fn render_bubble(hwnd: HWND) {
     canvas.clear_transparent();
     {
         let buf = canvas.pixels();
-        paint_bubble_into(buf, WIDTH, HEIGHT, 0.0, 0.0, &waveform, recording, wave_enabled);
+        paint_bubble_into(
+            buf,
+            WIDTH,
+            HEIGHT,
+            0.0,
+            0.0,
+            &waveform,
+            recording,
+            wave_enabled,
+        );
     }
     canvas.present_layered(hwnd);
 }
@@ -2361,10 +2553,33 @@ fn paint_bubble_into(
     let radius = ph / 2.0;
 
     // soft drop shadow, nudged down a touch
-    fill_shadow(buf, cw, ch, px - 1.0, py + 4.0, pw + 2.0, ph + 2.0, radius, 13.0, 0.45);
+    fill_shadow(
+        buf,
+        cw,
+        ch,
+        px - 1.0,
+        py + 4.0,
+        pw + 2.0,
+        ph + 2.0,
+        radius,
+        13.0,
+        0.45,
+    );
 
     // glassy pill body with a subtle top-to-bottom gradient
-    fill_round_rect(buf, cw, ch, px, py, pw, ph, radius, (46, 51, 62), (26, 29, 36), 0.98);
+    fill_round_rect(
+        buf,
+        cw,
+        ch,
+        px,
+        py,
+        pw,
+        ph,
+        radius,
+        (46, 51, 62),
+        (26, 29, 36),
+        0.98,
+    );
     // faint inner highlight along the top edge
     fill_round_rect(
         buf,
@@ -2405,7 +2620,17 @@ fn paint_bubble_into(
 
     // waveform fills the remainder of the pill
     let active = recording && wave_enabled;
-    draw_wave_bars(buf, cw, ch, waveform, active, dot_cx + dot_r, px + pw, py, ph);
+    draw_wave_bars(
+        buf,
+        cw,
+        ch,
+        waveform,
+        active,
+        dot_cx + dot_r,
+        px + pw,
+        py,
+        ph,
+    );
 }
 
 /// Mirrored, rounded, anti-aliased waveform bars centred in the pill.
@@ -2441,7 +2666,19 @@ fn draw_wave_bars(
         let half = (v * max_half).max(min_half);
         let cx = area_left + pitch * (i as f32 + 0.5);
         let x = cx - bw / 2.0;
-        fill_round_rect(buf, cw, ch, x, cy - half, bw, half * 2.0, bw / 2.0, top, bot, alpha);
+        fill_round_rect(
+            buf,
+            cw,
+            ch,
+            x,
+            cy - half,
+            bw,
+            half * 2.0,
+            bw / 2.0,
+            top,
+            bot,
+            alpha,
+        );
     }
 }
 
@@ -2630,9 +2867,45 @@ unsafe fn render_settings_canvas(
     // -------- pass 1: anti-aliased shapes straight into the pixel buffer --------
     {
         let buf = canvas.pixels();
-        fill_round_rect(buf, cw, ch, 0.0, 0.0, cw as f32, ch as f32, 0.0, (25, 27, 33), (16, 17, 21), 1.0);
-        fill_round_rect(buf, cw, ch, 28.0, 26.0, 4.0, 32.0, 2.0, (110, 162, 255), (84, 138, 250), 1.0);
-        fill_round_rect(buf, cw, ch, 20.0, card_top, 352.0, card_h, 16.0, (30, 33, 41), (25, 28, 35), 1.0);
+        fill_round_rect(
+            buf,
+            cw,
+            ch,
+            0.0,
+            0.0,
+            cw as f32,
+            ch as f32,
+            0.0,
+            (25, 27, 33),
+            (16, 17, 21),
+            1.0,
+        );
+        fill_round_rect(
+            buf,
+            cw,
+            ch,
+            28.0,
+            26.0,
+            4.0,
+            32.0,
+            2.0,
+            (110, 162, 255),
+            (84, 138, 250),
+            1.0,
+        );
+        fill_round_rect(
+            buf,
+            cw,
+            ch,
+            20.0,
+            card_top,
+            352.0,
+            card_h,
+            16.0,
+            (30, 33, 41),
+            (25, 28, 35),
+            1.0,
+        );
         fill_round_rect(
             buf,
             cw,
@@ -2652,6 +2925,7 @@ unsafe fn render_settings_canvas(
         draw_button_bg(buf, cw, ch, settings_clear_history_rect(), false);
         // shortcut rebind button (accent while capturing)
         draw_button_bg(buf, cw, ch, settings_shortcut_rect(), capturing);
+        draw_button_bg(buf, cw, ch, settings_target_language_rect(), true);
 
         for row in &rows {
             draw_toggle(buf, cw, ch, settings_toggle_rect(row.id), row.enabled);
@@ -2659,10 +2933,46 @@ unsafe fn render_settings_canvas(
 
         if history.is_some() {
             // history panel background + a thin modern scrollbar (mirrors the live look)
-            fill_round_rect(buf, cw, ch, ex as f32, ey as f32, ew as f32, eh as f32, 8.0, (33, 37, 46), (30, 34, 42), 1.0);
+            fill_round_rect(
+                buf,
+                cw,
+                ch,
+                ex as f32,
+                ey as f32,
+                ew as f32,
+                eh as f32,
+                8.0,
+                (33, 37, 46),
+                (30, 34, 42),
+                1.0,
+            );
             let sb_x = (ex + ew - 8) as f32;
-            fill_round_rect(buf, cw, ch, sb_x, (ey + 8) as f32, 4.0, (eh - 16) as f32, 2.0, (45, 50, 61), (45, 50, 61), 1.0);
-            fill_round_rect(buf, cw, ch, sb_x, (ey + 12) as f32, 4.0, eh as f32 * 0.4, 2.0, (92, 100, 116), (92, 100, 116), 1.0);
+            fill_round_rect(
+                buf,
+                cw,
+                ch,
+                sb_x,
+                (ey + 8) as f32,
+                4.0,
+                (eh - 16) as f32,
+                2.0,
+                (45, 50, 61),
+                (45, 50, 61),
+                1.0,
+            );
+            fill_round_rect(
+                buf,
+                cw,
+                ch,
+                sb_x,
+                (ey + 12) as f32,
+                4.0,
+                eh as f32 * 0.4,
+                2.0,
+                (92, 100, 116),
+                (92, 100, 116),
+                1.0,
+            );
         }
     }
 
@@ -2702,6 +3012,27 @@ unsafe fn render_settings_canvas(
         hotkey_label(settings.hotkey_mods, settings.hotkey_vk)
     };
     text_center(dc, &shortcut_label, settings_shortcut_rect());
+
+    SelectObject(dc, ui_font() as _);
+    SetTextColor(dc, rgb(233, 238, 244));
+    text_left(dc, "Target language", 40, 170, 160, 20);
+    SelectObject(dc, small_font() as _);
+    SetTextColor(dc, rgb(124, 134, 148));
+    text_left(
+        dc,
+        "Multilingual models only; English-only ignores it.",
+        40,
+        190,
+        168,
+        32,
+    );
+    SelectObject(dc, ui_font() as _);
+    SetTextColor(dc, rgb(245, 248, 252));
+    text_center(
+        dc,
+        target_language_label(&settings.target_language),
+        settings_target_language_rect(),
+    );
 
     SetTextColor(dc, rgb(245, 248, 252));
     text_center(dc, "Copy Latest", settings_copy_latest_rect());
@@ -2751,7 +3082,13 @@ unsafe fn render_settings_canvas(
                 bottom: (y + h).min(bottom),
             };
             let wide = wide_null(&item.text);
-            DrawTextW(dc, wide.as_ptr(), -1, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            DrawTextW(
+                dc,
+                wide.as_ptr(),
+                -1,
+                &mut r,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
             y += h + 12;
         }
     }
@@ -2772,10 +3109,38 @@ fn draw_toggle(buf: &mut [u32], cw: i32, ch: i32, row: RectI, enabled: bool) {
 
     let kr = 9.0;
     let ky = y + h / 2.0;
-    let kx = if enabled { x + w - kr - 3.0 } else { x + kr + 3.0 };
+    let kx = if enabled {
+        x + w - kr - 3.0
+    } else {
+        x + kr + 3.0
+    };
     // subtle knob shadow then the knob
-    fill_round_rect(buf, cw, ch, kx - kr, ky - kr + 1.0, kr * 2.0, kr * 2.0, kr, (0, 0, 0), (0, 0, 0), 0.20);
-    fill_round_rect(buf, cw, ch, kx - kr, ky - kr, kr * 2.0, kr * 2.0, kr, (255, 255, 255), (236, 240, 247), 1.0);
+    fill_round_rect(
+        buf,
+        cw,
+        ch,
+        kx - kr,
+        ky - kr + 1.0,
+        kr * 2.0,
+        kr * 2.0,
+        kr,
+        (0, 0, 0),
+        (0, 0, 0),
+        0.20,
+    );
+    fill_round_rect(
+        buf,
+        cw,
+        ch,
+        kx - kr,
+        ky - kr,
+        kr * 2.0,
+        kr * 2.0,
+        kr,
+        (255, 255, 255),
+        (236, 240, 247),
+        1.0,
+    );
 }
 
 /// Anti-aliased button background. Primary buttons get the accent gradient.
@@ -2948,6 +3313,33 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     DestroyMenu(menu);
 }
 
+unsafe fn show_target_language_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu == null_mut() {
+        return;
+    }
+    let selected = APP
+        .get()
+        .map(settings_snapshot)
+        .map(|settings| settings.target_language)
+        .unwrap_or_else(|| "en-US".to_string());
+    for (index, (locale, label)) in TARGET_LANGUAGES.iter().enumerate() {
+        let text = wide_null(label);
+        let flags = MF_STRING | if *locale == selected { MF_CHECKED } else { 0 };
+        AppendMenuW(
+            menu,
+            flags,
+            TARGET_LANGUAGE_MENU_BASE + index,
+            text.as_ptr(),
+        );
+    }
+    let mut point: POINT = std::mem::zeroed();
+    GetCursorPos(&mut point);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, null());
+    DestroyMenu(menu);
+}
+
 fn settings_close_rect() -> RectI {
     RectI {
         left: SETTINGS_WIDTH - 96,
@@ -2985,6 +3377,15 @@ fn settings_shortcut_rect() -> RectI {
     }
 }
 
+fn settings_target_language_rect() -> RectI {
+    RectI {
+        left: 208,
+        top: 171,
+        right: 360,
+        bottom: 205,
+    }
+}
+
 fn settings_toggle_rect(id: usize) -> RectI {
     let index = match id {
         SETTINGS_TOGGLE_STARTUP => 0,
@@ -3002,7 +3403,7 @@ fn settings_toggle_rect(id: usize) -> RectI {
         _ => 0,
     };
     // Toggles begin below the shortcut row.
-    let top = 170 + index as i32 * 49;
+    let top = 220 + index as i32 * 49;
     RectI {
         left: 32,
         top,
@@ -3286,11 +3687,26 @@ fn demo_history() -> Vec<HistoryItem> {
         text: text.to_string(),
     };
     vec![
-        make("Today, 2:14 PM", "Let's ship the new dictation bubble — it looks fantastic."),
-        make("Today, 2:11 PM", "Meeting notes: confirm the roadmap and follow up with the design team tomorrow."),
-        make("Today, 1:58 PM", "Reminder to refactor the audio capture pipeline next sprint."),
-        make("Today, 1:42 PM", "The quick brown fox jumps over the lazy dog."),
-        make("Yesterday, 6:30 PM", "Draft the release notes and update the screenshots in the README."),
+        make(
+            "Today, 2:14 PM",
+            "Let's ship the new dictation bubble — it looks fantastic.",
+        ),
+        make(
+            "Today, 2:11 PM",
+            "Meeting notes: confirm the roadmap and follow up with the design team tomorrow.",
+        ),
+        make(
+            "Today, 1:58 PM",
+            "Reminder to refactor the audio capture pipeline next sprint.",
+        ),
+        make(
+            "Today, 1:42 PM",
+            "The quick brown fox jumps over the lazy dog.",
+        ),
+        make(
+            "Yesterday, 6:30 PM",
+            "Draft the release notes and update the screenshots in the README.",
+        ),
     ]
 }
 
