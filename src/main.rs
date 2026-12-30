@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod asr;
+
 use anyhow::{Context, Result, anyhow};
+use asr::{MODELS, ModelInfo, Recognizer, model_info};
 use chrono::Local;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use once_cell::sync::OnceCell;
-use parakeet_rs::{Nemotron, NemotronMode};
 use core::ffi::c_void;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -80,32 +83,28 @@ const HOTKEY_ID: i32 = 42;
 const ENTER_HOTKEY_ID: i32 = 43;
 // Auto-stop recording after this many seconds without detected speech.
 const SILENCE_AUTO_STOP_SECS: u64 = 15;
-// Raw mic RMS above which we treat the user as speaking (for the silence auto-stop).
-// Compared against true loudness, NOT the visually-boosted bar height.
-const VOICE_RMS_THRESHOLD: f32 = 0.02;
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_UI_UPDATE: u32 = WM_APP + 1;
+const WM_RECORDING_ABORTED: u32 = WM_APP + 2;
 
 // Floating bubble: a soft-shadowed pill rendered with per-pixel alpha. The window
 // is larger than the pill so the drop shadow has room to fall off smoothly.
-const BUBBLE_MARGIN: i32 = 16;
-const PILL_W: i32 = 120;
-const PILL_H: i32 = 54;
-const WIDTH: i32 = PILL_W + BUBBLE_MARGIN * 2;
-const HEIGHT: i32 = PILL_H + BUBBLE_MARGIN * 2;
-const WAVE_BARS: usize = 18;
+const BUBBLE_MARGIN_X: i32 = 18;
+const BUBBLE_MARGIN_Y: i32 = 18;
+const PILL_W: i32 = 184;
+const PILL_H: i32 = 40;
+const WIDTH: i32 = PILL_W + BUBBLE_MARGIN_X * 2;
+const HEIGHT: i32 = PILL_H + BUBBLE_MARGIN_Y * 2;
+const WAVE_BARS: usize = 28;
 const ANIM_TIMER_ID: usize = 77;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 fps
 
-const SETTINGS_WIDTH: i32 = 700;
-const SETTINGS_HEIGHT: i32 = 792;
+const SETTINGS_WIDTH: i32 = 760;
+const SETTINGS_HEIGHT: i32 = 612;
 const HISTORY_EDIT_ID: usize = 3001;
-const NEMOTRON_SAMPLE_RATE: f64 = 16_000.0;
-const NEMOTRON_CHUNK_SIZE: usize = 8_960; // 560 ms at 16 kHz.
 
 const IDM_START_STOP: usize = 1001;
 const IDM_SHOW_HIDE: usize = 1002;
-const IDM_CLEAR: usize = 1003;
 const IDM_QUIT: usize = 1004;
 const SETTINGS_TOGGLE_STARTUP: usize = 2001;
 const SETTINGS_TOGGLE_PRELOAD: usize = 2002;
@@ -113,10 +112,7 @@ const SETTINGS_TOGGLE_LIVE_TYPE: usize = 2003;
 const SETTINGS_TOGGLE_FINAL_CLIPBOARD: usize = 2004;
 const SETTINGS_TOGGLE_FINAL_PASTE: usize = 2005;
 const SETTINGS_TOGGLE_SOUNDS: usize = 2006;
-const SETTINGS_TOGGLE_WAVEFORM: usize = 2007;
-const SETTINGS_TOGGLE_BUBBLE_CLICK_SETTINGS: usize = 2008;
 const SETTINGS_TOGGLE_FLOATING_BUBBLE: usize = 2009;
-const SETTINGS_TOGGLE_TRAY_WAVEFORM: usize = 2010;
 const SETTINGS_TOGGLE_ENTER_STOPS: usize = 2011;
 const SETTINGS_TOGGLE_SILENCE_STOP: usize = 2012;
 
@@ -141,6 +137,7 @@ enum EngineCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct AppSettings {
+    model: String,
     start_with_windows: bool,
     preload_model: bool,
     live_type_into_cursor: bool,
@@ -162,6 +159,7 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            model: MODELS[0].id.to_string(),
             start_with_windows: true,
             preload_model: true,
             // Default to the safe clipboard path: live keystroke injection only behaves
@@ -195,11 +193,12 @@ struct UiState {
     recording: bool,
     visible: bool,
     status: String,
-    transcript: String,
-    model_dir: String,
+    /// Model id and percentage while one is downloading.
+    download: Option<(&'static str, u8)>,
     waveform: Vec<f32>,
     current_level: f32,
     last_voice: Instant,
+    meter: LevelMeter,
 }
 
 struct AppState {
@@ -257,13 +256,14 @@ fn main() -> Result<()> {
         }
     }
 
-    let settings = load_settings();
+    let mut settings = load_settings();
+    use_installed_model(&mut settings);
     save_settings(&settings);
     apply_startup_setting(settings.start_with_windows);
     ensure_sound_assets();
     let history = load_history(settings.history_limit);
 
-    let (engine_tx, engine_rx) = bounded::<EngineCommand>(256);
+    let (engine_tx, engine_rx) = bounded::<EngineCommand>(8192);
     let app = Arc::new(AppState {
         engine_tx,
         recording: Arc::new(AtomicBool::new(false)),
@@ -279,12 +279,12 @@ fn main() -> Result<()> {
         ui: Mutex::new(UiState {
             recording: false,
             visible: true,
-            status: "Ready. Press Ctrl+Space to start.".to_string(),
-            transcript: "Tap Ctrl+Space to dictate.".to_string(),
-            model_dir: String::new(),
+            status: "Starting...".to_string(),
+            download: None,
             waveform: vec![0.0; WAVE_BARS],
             current_level: 0.0,
             last_voice: Instant::now(),
+            meter: LevelMeter::default(),
         }),
     });
 
@@ -295,14 +295,17 @@ fn main() -> Result<()> {
         move || run_engine(engine_rx, app)
     });
 
-    let _audio_stream = start_audio_capture(app.clone()).context("failed to start microphone")?;
-    if settings_snapshot(&app).preload_model {
+    ensure_microphone(&app);
+    let chosen = settings_snapshot(&app);
+    set_ready_status(&app);
+    if chosen.preload_model && model_info(&chosen.model).installed_dir().is_some() {
         let _ = app.engine_tx.send(EngineCommand::Preload);
     }
 
     unsafe {
         run_window(app).context("failed to run window")?;
     }
+    asr::cancel_download();
 
     Ok(())
 }
@@ -331,16 +334,26 @@ fn install_crash_logger() {
 }
 
 fn self_test() -> Result<()> {
-    let (mut model, model_dir) = load_nemotron()?;
-    model.reset();
-    let mode = match model.mode() {
-        NemotronMode::EnglishOnly => "English-only",
-        NemotronMode::Multilingual => "Multilingual",
-    };
-    let _ = model.transcribe_chunk(&vec![0.0; NEMOTRON_CHUNK_SIZE])?;
-    println!("Nemotron loaded: {mode}");
-    println!("Model dir: {}", model_dir.display());
+    let mut settings = load_settings();
+    use_installed_model(&mut settings);
+    let info = model_info(&settings.model);
+    Recognizer::load(info)?;
+    println!("{} loaded and ran.", info.name);
     Ok(())
+}
+
+/// The resting status line: what to do next.
+fn set_ready_status(app: &Arc<AppState>) {
+    let settings = settings_snapshot(app);
+    let status = if model_info(&settings.model).installed_dir().is_none() {
+        "Pick a model below to download it.".to_string()
+    } else if !MIC_READY.load(Ordering::SeqCst) {
+        "No microphone found. Plug one in and try again.".to_string()
+    } else {
+        let keys = hotkey_label(settings.hotkey_mods, settings.hotkey_vk);
+        format!("Ready. Press {keys} to talk.")
+    };
+    update_ui(app, |ui| ui.status = status);
 }
 
 fn apply_startup_setting(enabled: bool) {
@@ -395,15 +408,8 @@ fn toggle_setting(app: &Arc<AppState>, id: usize) {
                 settings.paste_final_on_stop = !settings.paste_final_on_stop
             }
             SETTINGS_TOGGLE_SOUNDS => settings.sounds_enabled = !settings.sounds_enabled,
-            SETTINGS_TOGGLE_WAVEFORM => settings.waveform_enabled = !settings.waveform_enabled,
-            SETTINGS_TOGGLE_BUBBLE_CLICK_SETTINGS => {
-                settings.bubble_click_opens_settings = !settings.bubble_click_opens_settings
-            }
             SETTINGS_TOGGLE_FLOATING_BUBBLE => {
                 settings.show_floating_bubble = !settings.show_floating_bubble
-            }
-            SETTINGS_TOGGLE_TRAY_WAVEFORM => {
-                settings.tray_waveform_enabled = !settings.tray_waveform_enabled
             }
             SETTINGS_TOGGLE_ENTER_STOPS => {
                 settings.enter_stops_recording = !settings.enter_stops_recording
@@ -429,7 +435,7 @@ fn toggle_setting(app: &Arc<AppState>, id: usize) {
             }
         }
     }
-    if settings.preload_model {
+    if id == SETTINGS_TOGGLE_PRELOAD && settings.preload_model {
         let _ = app.engine_tx.send(EngineCommand::Preload);
     }
     unsafe {
@@ -455,6 +461,64 @@ fn load_settings() -> AppSettings {
         .ok()
         .and_then(|json| serde_json::from_str::<AppSettings>(&json).ok())
         .unwrap_or_default()
+}
+
+/// Pick a model that is actually on disk: the chosen one if possible, else any other.
+/// Keeps people who already have a model working without a new download.
+fn use_installed_model(settings: &mut AppSettings) {
+    if model_info(&settings.model).installed_dir().is_none() {
+        if let Some(info) = MODELS.iter().find(|m| m.installed_dir().is_some()) {
+            settings.model = info.id.to_string();
+        }
+    }
+}
+
+/// Click on a model row: switch to it, downloading it first if needed.
+fn choose_model(app: &Arc<AppState>, info: &'static ModelInfo) {
+    if info.installed_dir().is_some() {
+        select_model(app, info);
+        return;
+    }
+    {
+        let mut ui = lock_ui(app);
+        if ui.download.is_some() {
+            return; // one at a time
+        }
+        ui.download = Some((info.id, 0));
+    }
+    update_ui(app, |ui| ui.status = format!("Downloading {}...", info.name));
+    let app = app.clone();
+    thread::spawn(move || {
+        let result = info.download(|percent| {
+            if lock_ui(&app).download != Some((info.id, percent)) {
+                update_ui(&app, |ui| ui.download = Some((info.id, percent)));
+            }
+        });
+        update_ui(&app, |ui| {
+            ui.download = None;
+            if let Err(err) = &result {
+                ui.status = format!("{}: {err}. Click to retry.", info.name);
+            }
+        });
+        if result.is_ok() {
+            select_model(&app, info);
+        }
+    });
+}
+
+fn select_model(app: &Arc<AppState>, info: &'static ModelInfo) {
+    let settings = {
+        let mut settings = app
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        settings.model = info.id.to_string();
+        settings.clone()
+    };
+    save_settings(&settings);
+    update_ui(app, |ui| ui.status = format!("{} selected.", info.name));
+    // Load now even without "Keep model loaded": the user is waiting to try it.
+    let _ = app.engine_tx.send(EngineCommand::Preload);
 }
 
 fn save_settings(settings: &AppSettings) {
@@ -539,10 +603,10 @@ unsafe fn create_history_edit(parent: HWND, app: &Arc<AppState>) {
             | (ES_READONLY as u32)
             | (ES_AUTOVSCROLL as u32)
             | (ES_NOHIDESEL as u32),
-        400,
-        182,
-        SETTINGS_WIDTH - 436,
-        SETTINGS_HEIGHT - 206,
+        HISTORY.left + 14,
+        HISTORY.top + 10,
+        HISTORY.right - HISTORY.left - 18,
+        HISTORY.bottom - HISTORY.top - 20,
         parent,
         HISTORY_EDIT_ID as _,
         GetModuleHandleW(null()),
@@ -730,7 +794,7 @@ unsafe fn run_window(app: Arc<AppState>) -> Result<()> {
         null_mut(),
     );
     if settings_hwnd != null_mut() {
-        SetLayeredWindowAttributes(settings_hwnd, 0, 246, LWA_ALPHA);
+        SetLayeredWindowAttributes(settings_hwnd, 0, 255, LWA_ALPHA);
         app.settings_hwnd
             .store(settings_hwnd as isize, Ordering::SeqCst);
         place_settings_window(settings_hwnd);
@@ -858,10 +922,18 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_RECORDING_ABORTED => {
+            unregister_enter_hotkey(hwnd);
+            // Show why: the settings window has the status line and the models.
+            if let Some(app) = APP.get() {
+                show_settings_window(app);
+            }
+            0
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             SetTextColor(hdc, rgb(225, 230, 238));
-            SetBkColor(hdc, rgb(33, 37, 46));
+            SetBkColor(hdc, rgb(CARD.0, CARD.1, CARD.2));
             edit_bg_brush() as isize
         }
         WM_DESTROY => {
@@ -880,203 +952,80 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Make sure the selected model is the one in memory. Reports problems in the status line.
+fn ensure_model(app: &Arc<AppState>, model: &mut Option<Recognizer>) -> bool {
+    let info = model_info(&settings_snapshot(app).model);
+    if model.as_ref().is_some_and(|m| m.id == info.id) {
+        return true;
+    }
+    *model = None; // free the old one first so two never sit in RAM together
+    update_ui(app, |ui| ui.status = format!("Loading {}...", info.name));
+    match Recognizer::load(info) {
+        Ok(loaded) => {
+            *model = Some(loaded);
+            true
+        }
+        Err(err) => {
+            update_ui(app, |ui| ui.status = format!("{err:#}"));
+            false
+        }
+    }
+}
+
 fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
-    let mut model: Option<Nemotron> = None;
-    let mut model_path = PathBuf::new();
+    let mut model: Option<Recognizer> = None;
     let mut active = false;
-    let mut audio_buffer = Vec::<f32>::with_capacity(NEMOTRON_CHUNK_SIZE * 2);
 
     loop {
         match rx.recv() {
             Ok(EngineCommand::Preload) => {
-                if model.is_some() {
-                    continue;
-                }
-                update_ui(&app, |ui| {
-                    ui.status = "Loading Nemotron...".to_string();
-                });
-                match load_nemotron() {
-                    Ok((loaded, path)) => {
-                        model = Some(loaded);
-                        model_path = path;
-                        update_ui(&app, |ui| {
-                            ui.status = "Ready. Nemotron loaded. Ctrl+Space toggles.".to_string();
-                            ui.model_dir = model_path.display().to_string();
-                            if ui.transcript.trim().is_empty() {
-                                ui.transcript = "Tap Ctrl+Space to dictate.".to_string();
-                            }
-                        });
-                    }
-                    Err(err) => {
-                        update_ui(&app, |ui| {
-                            ui.status = "Nemotron model missing or failed to load.".to_string();
-                            ui.transcript = format!("{err:#}");
-                            ui.model_dir = expected_model_hint();
-                        });
-                    }
+                // Mid-dictation, the switch waits for the next Start.
+                if !active && ensure_model(&app, &mut model) {
+                    set_ready_status(&app);
                 }
             }
             Ok(EngineCommand::Start) => {
-                audio_buffer.clear();
-                if model.is_none() {
-                    update_ui(&app, |ui| {
-                        ui.status = "Loading Nemotron model...".to_string();
-                    });
-                    match load_nemotron() {
-                        Ok((loaded, path)) => {
-                            model = Some(loaded);
-                            model_path = path;
-                        }
-                        Err(err) => {
-                            app.recording.store(false, Ordering::SeqCst);
-                            update_ui(&app, |ui| {
-                                ui.recording = false;
-                                ui.status = "Nemotron model missing or failed to load.".to_string();
-                                ui.transcript = format!("{err:#}");
-                                ui.model_dir = expected_model_hint();
-                            });
-                            continue;
-                        }
+                active = ensure_model(&app, &mut model);
+                if active {
+                    if let Some(model) = model.as_mut() {
+                        model.reset();
                     }
-                }
-
-                if let Some(model) = model.as_mut() {
-                    model.reset();
-                    active = true;
-                    update_ui(&app, |ui| {
-                        ui.recording = true;
-                        ui.status = "Listening...".to_string();
-                        ui.transcript.clear();
-                        ui.model_dir = model_path.display().to_string();
-                    });
-                    play_start_sound(&app);
+                    // A very quick stop may already have ended this recording.
+                    if app.recording.load(Ordering::SeqCst) {
+                        update_ui(&app, |ui| ui.status = "Listening...".to_string());
+                        play_start_sound(&app);
+                    }
+                } else {
+                    abort_recording(&app);
                 }
             }
             Ok(EngineCommand::Audio(samples)) => {
-                if !active {
-                    continue;
-                }
-                let Some(model) = model.as_mut() else {
+                let Some(model) = model.as_mut().filter(|_| active) else {
                     continue;
                 };
-
-                audio_buffer.extend(samples);
-                while audio_buffer.len() >= NEMOTRON_CHUNK_SIZE {
-                    let chunk: Vec<f32> = audio_buffer.drain(..NEMOTRON_CHUNK_SIZE).collect();
-                    match model.transcribe_chunk(&chunk) {
-                        Ok(text) if !text.is_empty() => {
-                            let settings = settings_snapshot(&app);
-                            let live_type = settings.live_type_into_cursor;
-                            // Type the new words directly via Unicode keystrokes —
-                            // the clipboard stays untouched until the final stop.
-                            let type_result = if live_type {
-                                type_unicode_text(
-                                    &text,
-                                    hwnd_from_app(&app),
-                                    target_hwnd_from_app(&app),
-                                    settings.paste_delay_ms,
-                                )
-                            } else {
-                                Ok(())
-                            };
-                            update_ui(&app, |ui| {
-                                ui.status = if let Err(err) = type_result {
-                                    format!("Live typing failed: {err}")
-                                } else if live_type {
-                                    "Listening... typing live.".to_string()
-                                } else {
-                                    "Listening...".to_string()
-                                };
-                                ui.transcript.push_str(&text);
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            active = false;
-                            app.recording.store(false, Ordering::SeqCst);
-                            update_ui(&app, |ui| {
-                                ui.recording = false;
-                                ui.status = "ASR error.".to_string();
-                                ui.transcript = format!("{err:#}");
-                            });
-                        }
+                match model.push(&samples) {
+                    Ok(text) => type_live(&app, &text),
+                    Err(err) => {
+                        active = false;
+                        abort_recording(&app);
+                        update_ui(&app, |ui| ui.status = format!("Speech error: {err:#}"));
                     }
                 }
             }
             Ok(EngineCommand::Stop) => {
-                app.recording.store(false, Ordering::SeqCst);
-                // Enter-to-stop wants a near-instant finish, so skip the extra
-                // silence-flush passes (they only squeeze out a touch more tail).
+                // Enter-to-stop wants a near-instant finish.
                 let fast = app.enter_pending.load(Ordering::SeqCst);
-                if active {
-                    active = false;
-                    if let Some(model) = model.as_mut() {
-                        if !audio_buffer.is_empty() {
-                            audio_buffer.resize(NEMOTRON_CHUNK_SIZE, 0.0);
-                            if let Ok(text) = model.transcribe_chunk(&audio_buffer) {
-                                paste_live_tail(&app, &text);
-                            }
-                            audio_buffer.clear();
-                        }
-                        let flush_passes = if fast { 0 } else { 3 };
-                        for _ in 0..flush_passes {
-                            if let Ok(text) = model.transcribe_chunk(&vec![0.0; NEMOTRON_CHUNK_SIZE])
-                            {
-                                paste_live_tail(&app, &text);
-                            }
-                        }
-
-                        let final_text = model.get_transcript();
-                        let has_final = !final_text.trim().is_empty();
-                        let settings = settings_snapshot(&app);
-                        let mut final_status = if has_final {
-                            "Stopped. Text was typed live.".to_string()
-                        } else {
-                            "Ready. Press Ctrl+Space to start.".to_string()
-                        };
-
-                        if has_final {
-                            add_history(&app, final_text.clone());
-                            // Paste-on-stop already writes the clipboard via Ctrl+V, so
-                            // only do a standalone copy when not pasting — never both.
-                            if settings.paste_final_on_stop {
-                                final_status = match paste_text_to_target(
-                                    &final_text,
-                                    hwnd_from_app(&app),
-                                    target_hwnd_from_app(&app),
-                                    settings.paste_delay_ms,
-                                ) {
-                                    Ok(()) => "Stopped. Final transcript pasted.".to_string(),
-                                    Err(err) => format!("Final paste failed: {err}"),
-                                };
-                            } else if settings.copy_final_to_clipboard {
-                                final_status =
-                                    match set_clipboard_text(&final_text, hwnd_from_app(&app)) {
-                                        Ok(()) => {
-                                            "Stopped. Final transcript copied to clipboard."
-                                                .to_string()
-                                        }
-                                        Err(err) => format!("Clipboard failed: {err}"),
-                                    };
-                            }
-                        }
-
-                        update_ui(&app, |ui| {
-                            ui.recording = false;
-                            ui.status = final_status;
-                            ui.transcript = if !has_final {
-                                "No speech detected.".to_string()
-                            } else {
-                                final_text
-                            };
-                        });
+                if let Some(model) = model.as_mut().filter(|_| active) {
+                    let result = model.finish(fast);
+                    if let Ok(text) = &result {
+                        type_live(&app, text);
                     }
-                } else {
-                    update_ui(&app, |ui| {
-                        ui.recording = false;
-                        ui.status = "Ready. Press Ctrl+Space to start.".to_string();
-                    });
+                    deliver_final(&app, model.text());
+                    if let Err(err) = result {
+                        update_ui(&app, |ui| ui.status = format!("Speech error: {err:#}"));
+                    }
                 }
+                active = false;
                 // If this stop was triggered by Enter, submit now that the full
                 // transcript has been typed.
                 if app.enter_pending.swap(false, Ordering::SeqCst) {
@@ -1088,69 +1037,68 @@ fn run_engine(rx: Receiver<EngineCommand>, app: Arc<AppState>) {
     }
 }
 
-fn load_nemotron() -> Result<(Nemotron, PathBuf)> {
-    let model_dir = find_model_dir()?;
-    let mut model = Nemotron::from_pretrained(&model_dir, None)
-        .map_err(|err| anyhow!("failed to load {}: {err}", model_dir.display()))?;
-
-    if model.mode() == NemotronMode::Multilingual {
-        model
-            .set_target_lang("auto")
-            .map_err(|err| anyhow!("failed to set multilingual auto language: {err}"))?;
+/// End a recording that cannot continue (no model, or the model failed).
+fn abort_recording(app: &Arc<AppState>) {
+    app.recording.store(false, Ordering::SeqCst);
+    app.enter_pending.store(false, Ordering::SeqCst);
+    update_ui(app, |ui| ui.recording = false);
+    unsafe {
+        // Hotkeys belong to the UI thread, so ask it to drop the Enter one.
+        PostMessageW(hwnd_from_app(app), WM_RECORDING_ABORTED, 0, 0);
     }
-
-    Ok((model, model_dir))
 }
 
-fn find_model_dir() -> Result<PathBuf> {
-    let mut candidates = Vec::<PathBuf>::new();
-
-    if let Ok(path) = env::var("NEMOTRON_MODEL_DIR") {
-        candidates.push(PathBuf::from(path));
+/// Save the finished transcript and paste or copy it, once.
+fn deliver_final(app: &Arc<AppState>, text: &str) {
+    if text.is_empty() {
+        update_ui(app, |ui| ui.status = "No speech detected.".to_string());
+        return;
     }
-
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("models").join("nemotron"));
-        candidates.push(cwd.join("models").join("nemotron_multi"));
+    add_history(app, text.to_string());
+    let settings = settings_snapshot(app);
+    // Pasting already goes through the clipboard, so never do both.
+    let result = if settings.paste_final_on_stop && !settings.live_type_into_cursor {
+        paste_text_to_target(
+            text,
+            hwnd_from_app(app),
+            target_hwnd_from_app(app),
+            settings.paste_delay_ms,
+        )
+    } else if settings.copy_final_to_clipboard {
+        set_clipboard_text(text, hwnd_from_app(app))
+    } else {
+        Ok(())
+    };
+    match result {
+        Ok(()) => set_ready_status(app),
+        Err(err) => update_ui(app, |ui| ui.status = format!("Could not insert text: {err}")),
     }
-
-    // Walk up from the executable so the model is found no matter the working
-    // directory. This matters for "Start with Windows", where Windows launches us
-    // with the working directory set to System32 — and for the cargo layout, where
-    // the exe sits in target\release\ but the model is in the project root.
-    if let Ok(exe) = env::current_exe() {
-        let mut dir = exe.parent();
-        for _ in 0..5 {
-            let Some(d) = dir else { break };
-            candidates.push(d.join("models").join("nemotron"));
-            candidates.push(d.join("models").join("nemotron_multi"));
-            dir = d.parent();
-        }
-    }
-
-    for candidate in &candidates {
-        if candidate.join("encoder.onnx").exists()
-            && candidate.join("decoder_joint.onnx").exists()
-            && candidate.join("tokenizer.model").exists()
-        {
-            return Ok(candidate.clone());
-        }
-    }
-
-    Err(anyhow!(
-        "Expected Nemotron ONNX files in one of these folders:\n{}",
-        candidates
-            .iter()
-            .map(|p| format!("  - {}", p.display()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    ))
 }
 
-fn expected_model_hint() -> String {
-    env::current_dir()
-        .map(|cwd| cwd.join("models").join("nemotron").display().to_string())
-        .unwrap_or_else(|_| "models\\nemotron".to_string())
+/// False until a microphone is open, and again if it gets unplugged.
+static MIC_READY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The open microphone. Lives on the UI thread because streams cannot move threads.
+    static MIC: RefCell<Option<cpal::Stream>> = const { RefCell::new(None) };
+}
+
+/// Open the default microphone unless one is already running. Call on the UI thread.
+fn ensure_microphone(app: &Arc<AppState>) -> bool {
+    if MIC_READY.load(Ordering::SeqCst) {
+        return true;
+    }
+    MIC.with_borrow_mut(|mic| {
+        *mic = None;
+        match start_audio_capture(app.clone()) {
+            Ok(stream) => {
+                *mic = Some(stream);
+                MIC_READY.store(true, Ordering::SeqCst);
+                true
+            }
+            Err(_) => false,
+        }
+    })
 }
 
 fn start_audio_capture(app: Arc<AppState>) -> Result<cpal::Stream> {
@@ -1163,20 +1111,14 @@ fn start_audio_capture(app: Arc<AppState>) -> Result<cpal::Stream> {
     let channels = input_config.channels() as usize;
     let config = input_config.config();
 
-    update_ui(&app, |ui| {
-        ui.status = format!(
-            "Ready. Mic: {} Hz, {} channel(s). Ctrl+Space toggles.",
-            sample_rate as u32, channels
-        );
-    });
-
     let tx = app.engine_tx.clone();
     let recording = app.recording.clone();
     let err_app = app.clone();
     let err_fn = move |err: cpal::StreamError| {
         update_ui(&err_app, |ui| {
-            ui.status = "Microphone error.".to_string();
-            ui.transcript = err.to_string();
+            ui.status = format!("Microphone error: {err}");
+            // Reopened on the next start, so replugging a headset just works.
+            MIC_READY.store(false, Ordering::SeqCst);
         });
     };
 
@@ -1238,7 +1180,7 @@ impl InputCallback {
             recording,
             app,
             was_recording: false,
-            resampler: LinearResampler::new(source_rate, NEMOTRON_SAMPLE_RATE),
+            resampler: LinearResampler::new(source_rate, asr::SAMPLE_RATE as f64),
         }
     }
 
@@ -1281,16 +1223,8 @@ impl InputCallback {
         }
 
         if !mono.is_empty() {
-            // Loudness -> bar height. NOISE_FLOOR gates hiss; GAIN sets sensitivity so
-            // ordinary speech reaches most of the height; the sub-1.0 exponent lifts
-            // quiet syllables so they read as tall bumps instead of tiny specks.
-            const NOISE_FLOOR: f32 = 0.006;
-            const GAIN: f32 = 14.0;
-            const SHAPE: f32 = 0.6;
             let rms = (mono.iter().map(|v| v * v).sum::<f32>() / mono.len() as f32).sqrt();
-            let norm = ((rms - NOISE_FLOOR) * GAIN).clamp(0.0, 1.0);
-            let level = norm.powf(SHAPE);
-            report_level(&self.app, level, rms);
+            report_level(&self.app, rms, mono.len() as f32 / self.resampler.source_rate as f32);
         }
 
         let mut out = Vec::new();
@@ -1362,6 +1296,11 @@ fn toggle_recording() {
 }
 
 fn start_recording(app: &Arc<AppState>) {
+    if !ensure_microphone(app) {
+        set_ready_status(app); // says that no microphone was found
+        show_settings_window(app);
+        return;
+    }
     remember_target_window(app);
     app.recording.store(true, Ordering::SeqCst);
     app.enter_pending.store(false, Ordering::SeqCst);
@@ -1370,8 +1309,8 @@ fn start_recording(app: &Arc<AppState>) {
         ui.recording = true;
         ui.visible = true;
         ui.status = "Starting...".to_string();
-        ui.transcript.clear();
         ui.last_voice = Instant::now(); // reset the silence timer
+        ui.meter = LevelMeter::default();
     });
     unsafe {
         let hwnd = hwnd_from_app(app);
@@ -1443,18 +1382,20 @@ fn play_sound_file(path: PathBuf) {
     });
 }
 
-fn paste_live_tail(app: &Arc<AppState>, text: &str) {
-    if text.is_empty() || !settings_snapshot(app).live_type_into_cursor {
+/// Type newly recognized words at the cursor, if live typing is on. The clipboard
+/// stays untouched until the final stop.
+fn type_live(app: &Arc<AppState>, text: &str) {
+    let settings = settings_snapshot(app);
+    if text.is_empty() || !settings.live_type_into_cursor {
         return;
     }
-
-    let delay_ms = settings_snapshot(app).paste_delay_ms;
-    if let Err(err) =
-        type_unicode_text(text, hwnd_from_app(app), target_hwnd_from_app(app), delay_ms)
-    {
-        update_ui(app, |ui| {
-            ui.status = format!("Live typing failed: {err}");
-        });
+    if let Err(err) = type_unicode_text(
+        text,
+        hwnd_from_app(app),
+        target_hwnd_from_app(app),
+        settings.paste_delay_ms,
+    ) {
+        update_ui(app, |ui| ui.status = format!("Live typing failed: {err}"));
     }
 }
 
@@ -1668,15 +1609,6 @@ fn type_unicode_text(
     }
 }
 
-fn clear_transcript() {
-    if let Some(app) = APP.get() {
-        update_ui(app, |ui| {
-            ui.transcript.clear();
-            ui.status = "Cleared. Press Ctrl+Space to start.".to_string();
-        });
-    }
-}
-
 fn toggle_window_visibility() {
     let Some(app) = APP.get() else {
         return;
@@ -1843,7 +1775,6 @@ fn handle_command(command: usize) {
     match command {
         IDM_START_STOP => toggle_recording(),
         IDM_SHOW_HIDE => toggle_window_visibility(),
-        IDM_CLEAR => clear_transcript(),
         IDM_QUIT => unsafe {
             let Some(app) = APP.get() else {
                 return;
@@ -1871,7 +1802,7 @@ fn handle_click(x: i32, y: i32) {
 
 fn should_start_drag(hwnd: HWND, x: i32, y: i32) -> bool {
     if is_settings_window(hwnd) {
-        y < 84 && !settings_close_rect().contains(x, y)
+        y < 68 && !settings_close_rect().contains(x, y)
     } else {
         true
     }
@@ -1984,7 +1915,7 @@ fn handle_settings_click(x: i32, y: i32) {
         if let Some(item) = history_snapshot(app).first() {
             let _ = set_clipboard_text(&item.text, settings_hwnd_from_app(app));
             update_ui(app, |ui| {
-                ui.status = "Latest history item copied.".to_string();
+                ui.status = "Latest dictation copied.".to_string();
             });
         }
         return;
@@ -1995,20 +1926,14 @@ fn handle_settings_click(x: i32, y: i32) {
         return;
     }
 
-    for id in [
-        SETTINGS_TOGGLE_STARTUP,
-        SETTINGS_TOGGLE_PRELOAD,
-        SETTINGS_TOGGLE_LIVE_TYPE,
-        SETTINGS_TOGGLE_FINAL_CLIPBOARD,
-        SETTINGS_TOGGLE_FINAL_PASTE,
-        SETTINGS_TOGGLE_SOUNDS,
-        SETTINGS_TOGGLE_WAVEFORM,
-        SETTINGS_TOGGLE_BUBBLE_CLICK_SETTINGS,
-        SETTINGS_TOGGLE_FLOATING_BUBBLE,
-        SETTINGS_TOGGLE_TRAY_WAVEFORM,
-        SETTINGS_TOGGLE_ENTER_STOPS,
-        SETTINGS_TOGGLE_SILENCE_STOP,
-    ] {
+    for (index, info) in MODELS.iter().enumerate() {
+        if settings_model_rect(index).contains(x, y) {
+            choose_model(app, info);
+            return;
+        }
+    }
+
+    for id in TOGGLE_ORDER {
         if settings_toggle_rect(id).contains(x, y) {
             toggle_setting(app, id);
             return;
@@ -2036,21 +1961,59 @@ where
     }
 }
 
-/// Called from the audio thread with the latest instantaneous bar height (0..1).
-/// Smooths it with a fast attack / slow release so the meter feels responsive but
-/// never jittery, then stashes it for the UI-thread animation timer to sample.
-/// Does no GDI work — drawing only happens on the UI thread.
-fn report_level(app: &Arc<AppState>, target: f32, rms: f32) {
-    let target = target.clamp(0.0, 1.0);
+/// Turns microphone loudness into bar height by adapting to the microphone, so a quiet
+/// mic moves the bars as much as a loud one. Works in decibels, like hearing does.
+#[derive(Debug)]
+struct LevelMeter {
+    /// Background noise: starts at the first sound heard, drops to new lows quickly,
+    /// creeps up slowly.
+    floor: Option<f32>,
+    /// Recent speech peak: jumps up quickly, sinks slowly.
+    peak: f32,
+}
+
+impl Default for LevelMeter {
+    fn default() -> Self {
+        Self { floor: None, peak: -40.0 }
+    }
+}
+
+impl LevelMeter {
+    /// Feed `secs` of audio at loudness `rms`. Returns (bar height 0..1, is this speech).
+    fn update(&mut self, rms: f32, secs: f32) -> (f32, bool) {
+        const MIN_RANGE: f32 = 20.0; // keeps plain background noise from filling the bars
+        let db = 20.0 * rms.max(1e-5).log10();
+        // Capped, in case the recording starts mid-word on a loud mic.
+        let mut floor = self.floor.unwrap_or(db.min(-42.0));
+        if db < floor {
+            floor += (db - floor) * (secs * 12.0).min(1.0);
+        } else {
+            floor += 1.5 * secs;
+        }
+        let floor = floor.clamp(-72.0, -30.0);
+        self.floor = Some(floor);
+        if db > self.peak {
+            self.peak += (db - self.peak) * (secs * 25.0).min(1.0);
+        } else {
+            self.peak -= 3.0 * secs;
+        }
+        self.peak = self.peak.max(floor + MIN_RANGE);
+
+        let above = db - floor;
+        let level = ((above - 5.0) / (self.peak - floor - 5.0)).clamp(0.0, 1.0);
+        (level, above > 10.0)
+    }
+}
+
+/// Called from the audio thread with the latest loudness. Smooths it with a fast
+/// attack / slower release, then stashes it for the UI-thread animation timer.
+/// Does no GDI work: drawing only happens on the UI thread.
+fn report_level(app: &Arc<AppState>, rms: f32, secs: f32) {
     let mut ui = lock_ui(app);
-    let prev = ui.current_level;
-    let smoothed = if target > prev {
-        prev * 0.4 + target * 0.6
-    } else {
-        prev * 0.78 + target * 0.22
-    };
-    ui.current_level = smoothed.clamp(0.0, 1.0);
-    if rms > VOICE_RMS_THRESHOLD {
+    let (target, speaking) = ui.meter.update(rms, secs);
+    let rate = if target > ui.current_level { 60.0 } else { 14.0 };
+    ui.current_level += (target - ui.current_level) * (secs * rate).min(1.0);
+    if speaking {
         ui.last_voice = Instant::now();
     }
 }
@@ -2354,8 +2317,8 @@ fn paint_bubble_into(
     recording: bool,
     wave_enabled: bool,
 ) {
-    let px = ox + BUBBLE_MARGIN as f32;
-    let py = oy + BUBBLE_MARGIN as f32;
+    let px = ox + BUBBLE_MARGIN_X as f32;
+    let py = oy + BUBBLE_MARGIN_Y as f32;
     let pw = PILL_W as f32;
     let ph = PILL_H as f32;
     let radius = ph / 2.0;
@@ -2363,26 +2326,15 @@ fn paint_bubble_into(
     // soft drop shadow, nudged down a touch
     fill_shadow(buf, cw, ch, px - 1.0, py + 4.0, pw + 2.0, ph + 2.0, radius, 13.0, 0.45);
 
-    // glassy pill body with a subtle top-to-bottom gradient
-    fill_round_rect(buf, cw, ch, px, py, pw, ph, radius, (46, 51, 62), (26, 29, 36), 0.98);
-    // faint inner highlight along the top edge
+    // flat dark pill with a hairline edge so it stays visible on dark backgrounds
+    fill_round_rect(buf, cw, ch, px, py, pw, ph, radius, (74, 78, 90), (52, 55, 64), 1.0);
     fill_round_rect(
-        buf,
-        cw,
-        ch,
-        px + 2.0,
-        py + 1.5,
-        pw - 4.0,
-        ph * 0.5,
-        radius,
-        (255, 255, 255),
-        (255, 255, 255),
-        0.05,
+        buf, cw, ch, px + 1.0, py + 1.0, pw - 2.0, ph - 2.0, radius - 1.0, (22, 23, 28), (22, 23, 28), 1.0,
     );
 
     // status dot on the left
     let dot_r = 4.5;
-    let dot_cx = px + 15.0;
+    let dot_cx = px + 19.0;
     let dot_cy = py + ph / 2.0;
     let (dot_col, dot_a): (Rgb, f32) = if recording {
         ((255, 92, 92), 0.95)
@@ -2422,16 +2374,17 @@ fn draw_wave_bars(
     ph: f32,
 ) {
     let n = wave.len().max(1);
-    let area_left = left_edge + 6.0;
-    let area_right = pill_right - 12.0;
+    let area_left = left_edge + 9.0;
+    let area_right = pill_right - 16.0;
     let area_w = (area_right - area_left).max(1.0);
     let pitch = area_w / n as f32;
     let bw = (pitch * 0.55).clamp(2.0, 4.0);
     let cy = py + ph / 2.0;
-    let max_half = ph / 2.0 - 8.0;
+    // Keep the waveform nearly edge-to-edge in the compact pill.
+    let max_half = ph / 2.0 - 5.0;
     let min_half = 1.3;
     let (top, bot): (Rgb, Rgb) = if active {
-        ((150, 192, 255), (86, 148, 250))
+        ((222, 236, 255), (104, 168, 255))
     } else {
         ((78, 86, 100), (60, 66, 78))
     };
@@ -2501,88 +2454,83 @@ unsafe fn on_anim_tick(hwnd: HWND) {
     }
 }
 
-struct SettingRow {
-    id: usize,
-    title: &'static str,
-    detail: &'static str,
-    enabled: bool,
-}
+// --- Settings window look --------------------------------------------------
 
-fn setting_rows(settings: &AppSettings) -> Vec<SettingRow> {
-    vec![
-        SettingRow {
-            id: SETTINGS_TOGGLE_STARTUP,
-            title: "Start with Windows",
-            detail: "Launch automatically after sign-in.",
-            enabled: settings.start_with_windows,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_PRELOAD,
-            title: "Preload Nemotron",
-            detail: "Use RAM so the first dictation starts faster.",
-            enabled: settings.preload_model,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_LIVE_TYPE,
-            title: "Type live into cursor",
-            detail: "As you speak. Text fields only - off is safer.",
-            enabled: settings.live_type_into_cursor,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_FINAL_CLIPBOARD,
-            title: "Copy final to clipboard",
-            detail: "Copy the full transcript once on stop.",
-            enabled: settings.copy_final_to_clipboard,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_FINAL_PASTE,
-            title: "Paste final on stop",
-            detail: "Off by default to avoid duplicates.",
-            enabled: settings.paste_final_on_stop,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_SOUNDS,
-            title: "Soft sound cues",
-            detail: "Short low-volume start and stop chimes.",
-            enabled: settings.sounds_enabled,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_WAVEFORM,
-            title: "Waveform animation",
-            detail: "Show live mic levels while recording.",
-            enabled: settings.waveform_enabled,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_BUBBLE_CLICK_SETTINGS,
-            title: "Bubble click opens settings",
-            detail: "Off makes a bubble click toggle recording.",
-            enabled: settings.bubble_click_opens_settings,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_FLOATING_BUBBLE,
-            title: "Show floating bubble",
-            detail: "Off keeps control in the tray only.",
-            enabled: settings.show_floating_bubble,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_TRAY_WAVEFORM,
-            title: "Animate the tray icon",
-            detail: "Pulse the taskbar tray icon while speaking.",
-            enabled: settings.tray_waveform_enabled,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_ENTER_STOPS,
-            title: "Enter stops recording",
-            detail: "Press Enter to finish and submit the text.",
-            enabled: settings.enter_stops_recording,
-        },
-        SettingRow {
-            id: SETTINGS_TOGGLE_SILENCE_STOP,
-            title: "Auto-stop on silence",
-            detail: "Stop after 15s with no speech. Off to pause freely.",
-            enabled: settings.silence_auto_stop,
-        },
-    ]
+const BG: Rgb = (17, 18, 21);
+const CARD: Rgb = (27, 28, 33);
+const LINE: Rgb = (42, 44, 51);
+const ACCENT: Rgb = (76, 141, 255);
+const TEXT: Rgb = (236, 238, 242);
+const MUTED: Rgb = (146, 150, 161);
+
+const ROW_H: i32 = 54;
+const MODEL_CARD: RectI = RectI { left: 24, top: 100, right: 372, bottom: 100 + ROW_H * 3 };
+const SHORTCUT_CARD: RectI = RectI { left: 24, top: 274, right: 372, bottom: 326 };
+const HISTORY: RectI = RectI { left: 24, top: 370, right: 372, bottom: 586 };
+const OPTIONS_CARD: RectI = RectI { left: 388, top: 100, right: 736, bottom: 100 + ROW_H * 9 };
+
+/// The switches shown in settings, top to bottom.
+const TOGGLE_ORDER: [usize; 9] = [
+    SETTINGS_TOGGLE_FINAL_PASTE,
+    SETTINGS_TOGGLE_FINAL_CLIPBOARD,
+    SETTINGS_TOGGLE_LIVE_TYPE,
+    SETTINGS_TOGGLE_ENTER_STOPS,
+    SETTINGS_TOGGLE_SILENCE_STOP,
+    SETTINGS_TOGGLE_SOUNDS,
+    SETTINGS_TOGGLE_FLOATING_BUBBLE,
+    SETTINGS_TOGGLE_PRELOAD,
+    SETTINGS_TOGGLE_STARTUP,
+];
+
+/// Title, one-line explanation, and current state of a switch.
+fn toggle_row(settings: &AppSettings, id: usize) -> (&'static str, &'static str, bool) {
+    match id {
+        SETTINGS_TOGGLE_FINAL_PASTE => (
+            "Paste when done",
+            "Puts the text at your cursor when you stop.",
+            settings.paste_final_on_stop,
+        ),
+        SETTINGS_TOGGLE_FINAL_CLIPBOARD => (
+            "Copy to clipboard",
+            "Keeps the text ready to paste again.",
+            settings.copy_final_to_clipboard,
+        ),
+        SETTINGS_TOGGLE_LIVE_TYPE => (
+            "Type while I talk",
+            "Replaces pasting. Best in plain text boxes.",
+            settings.live_type_into_cursor,
+        ),
+        SETTINGS_TOGGLE_ENTER_STOPS => (
+            "Enter stops and sends",
+            "Finishes the text, then presses Enter.",
+            settings.enter_stops_recording,
+        ),
+        SETTINGS_TOGGLE_SILENCE_STOP => (
+            "Stop on silence",
+            "Ends after 15 seconds without speech.",
+            settings.silence_auto_stop,
+        ),
+        SETTINGS_TOGGLE_SOUNDS => (
+            "Sounds",
+            "Soft chimes on start and stop.",
+            settings.sounds_enabled,
+        ),
+        SETTINGS_TOGGLE_FLOATING_BUBBLE => (
+            "Floating bubble",
+            "Off leaves only the tray icon.",
+            settings.show_floating_bubble,
+        ),
+        SETTINGS_TOGGLE_PRELOAD => (
+            "Keep model loaded",
+            "Instant first start, but uses memory.",
+            settings.preload_model,
+        ),
+        _ => (
+            "Start with Windows",
+            "Opens when you sign in.",
+            settings.start_with_windows,
+        ),
+    }
 }
 
 unsafe fn paint_settings(hwnd: HWND) {
@@ -2597,105 +2545,122 @@ unsafe fn paint_settings(hwnd: HWND) {
         return;
     }
     let capturing = app.capturing_hotkey.load(Ordering::SeqCst);
+    let (status, download) = {
+        let ui = lock_ui(app);
+        (ui.status.clone(), ui.download)
+    };
     if let Some(mut canvas) = Canvas::new(SETTINGS_WIDTH, SETTINGS_HEIGHT) {
         // history = None: the live EDIT control paints the recent-dictations panel.
-        render_settings_canvas(&mut canvas, &settings, None, capturing);
+        render_settings_canvas(&mut canvas, &settings, None, capturing, &status, download);
         canvas.blit_to(hdc);
     }
     EndPaint(hwnd, &ps);
 }
 
-/// Render the entire settings surface into a canvas: background, cards, toggle
-/// switches, buttons and ClearType text. When `history` is Some, the recent-dictations
-/// panel (normally the live EDIT control) is drawn too — used by the asset exporter.
+/// Render the entire settings surface into a canvas: shapes first, then ClearType text.
+/// When `history` is Some, the recent-dictations panel (normally the live EDIT control)
+/// is drawn too; the asset exporter uses that.
 unsafe fn render_settings_canvas(
     canvas: &mut Canvas,
     settings: &AppSettings,
     history: Option<&[HistoryItem]>,
     capturing: bool,
+    status: &str,
+    download: Option<(&'static str, u8)>,
 ) {
-    let rows = setting_rows(settings);
     let cw = canvas.w;
     let ch = canvas.h;
-    let card_top = 102.0;
-    let card_h = ch as f32 - card_top - 20.0;
-    let right_card_x = 384.0;
-
-    // history panel region (matches create_history_edit)
-    let ex = 400;
-    let ey = 182;
-    let ew = SETTINGS_WIDTH - 436;
-    let eh = SETTINGS_HEIGHT - 206;
+    let installed = MODELS.each_ref().map(|m| history.is_some() || m.installed_dir().is_some());
 
     // -------- pass 1: anti-aliased shapes straight into the pixel buffer --------
     {
         let buf = canvas.pixels();
-        fill_round_rect(buf, cw, ch, 0.0, 0.0, cw as f32, ch as f32, 0.0, (25, 27, 33), (16, 17, 21), 1.0);
-        fill_round_rect(buf, cw, ch, 28.0, 26.0, 4.0, 32.0, 2.0, (110, 162, 255), (84, 138, 250), 1.0);
-        fill_round_rect(buf, cw, ch, 20.0, card_top, 352.0, card_h, 16.0, (30, 33, 41), (25, 28, 35), 1.0);
-        fill_round_rect(
-            buf,
-            cw,
-            ch,
-            right_card_x,
-            card_top,
-            cw as f32 - right_card_x - 20.0,
-            card_h,
-            16.0,
-            (30, 33, 41),
-            (25, 28, 35),
-            1.0,
-        );
-
-        draw_button_bg(buf, cw, ch, settings_close_rect(), false);
-        draw_button_bg(buf, cw, ch, settings_copy_latest_rect(), true);
-        draw_button_bg(buf, cw, ch, settings_clear_history_rect(), false);
-        // shortcut rebind button (accent while capturing)
-        draw_button_bg(buf, cw, ch, settings_shortcut_rect(), capturing);
-
-        for row in &rows {
-            draw_toggle(buf, cw, ch, settings_toggle_rect(row.id), row.enabled);
+        fill_round_rect(buf, cw, ch, 0.0, 0.0, cw as f32, ch as f32, 0.0, BG, BG, 1.0);
+        for card in [MODEL_CARD, SHORTCUT_CARD, HISTORY, OPTIONS_CARD] {
+            fill_rect_i(buf, cw, ch, card, 10.0, CARD);
+        }
+        for card in [MODEL_CARD, OPTIONS_CARD] {
+            let mut y = card.top + ROW_H;
+            while y < card.bottom {
+                let line = RectI { left: card.left + 16, top: y, right: card.right - 16, bottom: y + 1 };
+                fill_rect_i(buf, cw, ch, line, 0.0, LINE);
+                y += ROW_H;
+            }
         }
 
-        if history.is_some() {
-            // history panel background + a thin modern scrollbar (mirrors the live look)
-            fill_round_rect(buf, cw, ch, ex as f32, ey as f32, ew as f32, eh as f32, 8.0, (33, 37, 46), (30, 34, 42), 1.0);
-            let sb_x = (ex + ew - 8) as f32;
-            fill_round_rect(buf, cw, ch, sb_x, (ey + 8) as f32, 4.0, (eh - 16) as f32, 2.0, (45, 50, 61), (45, 50, 61), 1.0);
-            fill_round_rect(buf, cw, ch, sb_x, (ey + 12) as f32, 4.0, eh as f32 * 0.4, 2.0, (92, 100, 116), (92, 100, 116), 1.0);
+        for (index, info) in MODELS.iter().enumerate() {
+            let row = settings_model_rect(index);
+            let (cx, cy) = ((row.left + 26) as f32, (row.top + row.bottom) as f32 / 2.0);
+            let mut disc = |r: f32, c: Rgb| {
+                fill_round_rect(buf, cw, ch, cx - r, cy - r, r * 2.0, r * 2.0, r, c, c, 1.0)
+            };
+            if installed[index] && settings.model == info.id {
+                disc(8.0, ACCENT);
+                disc(3.5, (255, 255, 255));
+            } else {
+                disc(8.0, (92, 96, 108));
+                disc(6.5, CARD);
+            }
+            if let Some((_, percent)) = download.filter(|(id, _)| *id == info.id) {
+                let full = (row.right - row.left - 32) as f32;
+                let (x, y) = ((row.left + 16) as f32, (row.bottom - 3) as f32);
+                fill_round_rect(buf, cw, ch, x, y, full, 3.0, 1.5, LINE, LINE, 1.0);
+                let part = full * percent as f32 / 100.0;
+                fill_round_rect(buf, cw, ch, x, y, part, 3.0, 1.5, ACCENT, ACCENT, 1.0);
+            }
+        }
+
+        draw_button_bg(buf, cw, ch, settings_shortcut_rect(), capturing);
+        for id in TOGGLE_ORDER {
+            draw_toggle(buf, cw, ch, settings_toggle_rect(id), toggle_row(settings, id).2);
         }
     }
 
     // -------- pass 2: ClearType text on top via GDI --------
     let dc = canvas.hdc;
     SetBkMode(dc, TRANSPARENT as i32);
+    let color = |c: Rgb| {
+        SetTextColor(dc, rgb(c.0, c.1, c.2));
+    };
 
     SelectObject(dc, title_font() as _);
-    SetTextColor(dc, rgb(237, 241, 247));
-    text_left(dc, "Nemotron Bubble", 42, 22, 320, 34);
+    color(TEXT);
+    text_left(dc, "Nemotron Bubble", 24, 16, 400, 28);
 
     SelectObject(dc, small_font() as _);
-    SetTextColor(dc, rgb(140, 150, 164));
-    text_left(dc, "Settings & recent dictations", 42, 54, 320, 20);
+    color(MUTED);
+    text_left(dc, status, 24, 44, SETTINGS_WIDTH - 100, 18);
+    text_left(dc, "Model", 24, 78, 200, 18);
+    text_left(dc, "Options", OPTIONS_CARD.left, 78, 200, 18);
+    text_left(dc, "Recent", 24, 346, 100, 18);
+    color(ACCENT);
+    text_center(dc, "Copy latest", settings_copy_latest_rect());
+    color(MUTED);
+    text_center(dc, "Clear", settings_clear_history_rect());
+    SelectObject(dc, title_font() as _);
+    text_center(dc, "\u{00D7}", settings_close_rect());
+
+    for (index, info) in MODELS.iter().enumerate() {
+        let row = settings_model_rect(index);
+        SelectObject(dc, ui_font() as _);
+        color(TEXT);
+        text_left(dc, info.name, row.left + 48, row.top + 8, 180, 20);
+        SelectObject(dc, small_font() as _);
+        color(MUTED);
+        text_left(dc, info.detail, row.left + 48, row.top + 28, 288, 18);
+        let note = match download.filter(|(id, _)| *id == info.id) {
+            Some((_, percent)) => format!("{percent}%"),
+            None if installed[index] => String::new(),
+            None => format!("Download {} MB", info.download_mb()),
+        };
+        color(ACCENT);
+        let right = RectI { left: row.right - 136, top: row.top + 8, right: row.right - 12, bottom: row.top + 28 };
+        text_center(dc, &note, right);
+    }
 
     SelectObject(dc, ui_font() as _);
-    SetTextColor(dc, rgb(210, 216, 226));
-    text_center(dc, "Close", settings_close_rect());
-
-    SelectObject(dc, small_font() as _);
-    SetTextColor(dc, rgb(122, 132, 147));
-    text_left(dc, "BEHAVIOR", 34, 82, 200, 18);
-    text_left(dc, "HISTORY", right_card_x as i32 + 16, 82, 200, 18);
-
-    // shortcut row
-    SelectObject(dc, ui_font() as _);
-    SetTextColor(dc, rgb(233, 238, 244));
-    text_left(dc, "Global shortcut", 40, 115, 168, 20);
-    SelectObject(dc, small_font() as _);
-    SetTextColor(dc, rgb(124, 134, 148));
-    text_left(dc, "Click, then press your keys.", 40, 135, 168, 18);
-    SelectObject(dc, ui_font() as _);
-    SetTextColor(dc, rgb(245, 248, 252));
+    color(TEXT);
+    text_left(dc, "Shortcut", SHORTCUT_CARD.left + 16, SHORTCUT_CARD.top + 16, 120, 20);
     let shortcut_label = if capturing {
         "Press keys...".to_string()
     } else {
@@ -2703,74 +2668,58 @@ unsafe fn render_settings_canvas(
     };
     text_center(dc, &shortcut_label, settings_shortcut_rect());
 
-    SetTextColor(dc, rgb(245, 248, 252));
-    text_center(dc, "Copy Latest", settings_copy_latest_rect());
-    SetTextColor(dc, rgb(214, 220, 230));
-    text_center(dc, "Clear", settings_clear_history_rect());
-
-    SetTextColor(dc, rgb(126, 136, 150));
-    text_left(
-        dc,
-        "Select a line and copy with Ctrl+C.",
-        right_card_x as i32 + 16,
-        158,
-        cw - right_card_x as i32 - 36,
-        18,
-    );
-
-    for row in &rows {
-        let rect = settings_toggle_rect(row.id);
+    for id in TOGGLE_ORDER {
+        let row = settings_toggle_rect(id);
+        let (title, detail, _) = toggle_row(settings, id);
         SelectObject(dc, ui_font() as _);
-        SetTextColor(dc, rgb(233, 238, 244));
-        text_left(dc, row.title, rect.left + 8, rect.top + 1, 232, 20);
+        color(TEXT);
+        text_left(dc, title, row.left + 16, row.top + 8, 260, 20);
         SelectObject(dc, small_font() as _);
-        SetTextColor(dc, rgb(124, 134, 148));
-        text_left(dc, row.detail, rect.left + 8, rect.top + 21, 248, 18);
+        color(MUTED);
+        text_left(dc, detail, row.left + 16, row.top + 28, 272, 18);
     }
 
     if let Some(items) = history {
-        let mut y = ey + 12;
-        let bottom = ey + eh - 12;
-        let text_w = ew - 30;
-        for item in items {
-            if y > bottom - 16 {
-                break;
-            }
-            SelectObject(dc, small_font() as _);
-            SetTextColor(dc, rgb(140, 152, 170));
-            text_left(dc, &item.timestamp, ex + 14, y, text_w, 16);
-            y += 18;
-            SelectObject(dc, ui_font() as _);
-            SetTextColor(dc, rgb(216, 223, 233));
-            let lines = (item.text.chars().count() / 32 + 1).min(3) as i32;
-            let h = lines * 19;
-            let mut r = RECT {
-                left: ex + 14,
-                top: y,
-                right: ex + 14 + text_w,
-                bottom: (y + h).min(bottom),
-            };
-            let wide = wide_null(&item.text);
-            DrawTextW(dc, wide.as_ptr(), -1, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            y += h + 12;
-        }
+        // Same text layout as the live EDIT control.
+        SelectObject(dc, ui_font() as _);
+        SetTextColor(dc, rgb(225, 230, 238));
+        let mut r = RECT {
+            left: HISTORY.left + 15,
+            top: HISTORY.top + 10,
+            right: HISTORY.right - 24,
+            bottom: HISTORY.bottom - 10,
+        };
+        let text = items
+            .iter()
+            .map(|item| format!("{}\n{}\n", item.timestamp, item.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let wide = wide_null(&text);
+        DrawTextW(dc, wide.as_ptr(), -1, &mut r, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     }
+}
+
+/// `fill_round_rect` for a single flat colour and integer rectangle.
+fn fill_rect_i(buf: &mut [u32], cw: i32, ch: i32, r: RectI, radius: f32, color: Rgb) {
+    let (x, y) = (r.left as f32, r.top as f32);
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    fill_round_rect(buf, cw, ch, x, y, w, h, radius, color, color, 1.0);
 }
 
 /// Anti-aliased toggle switch (track + knob) inside a settings row.
 fn draw_toggle(buf: &mut [u32], cw: i32, ch: i32, row: RectI, enabled: bool) {
-    let w = 46.0;
-    let h = 24.0;
-    let x = (row.right - 50) as f32;
-    let y = (row.top + 10) as f32;
+    let w = 40.0;
+    let h = 22.0;
+    let x = (row.right - 16) as f32 - w;
+    let y = (row.top + row.bottom) as f32 / 2.0 - h / 2.0;
     let (track_top, track_bot): (Rgb, Rgb) = if enabled {
-        ((92, 152, 252), (58, 118, 240))
+        (ACCENT, ACCENT)
     } else {
-        ((66, 72, 84), (52, 57, 67))
+        ((62, 64, 73), (62, 64, 73))
     };
     fill_round_rect(buf, cw, ch, x, y, w, h, h / 2.0, track_top, track_bot, 1.0);
 
-    let kr = 9.0;
+    let kr = 8.0;
     let ky = y + h / 2.0;
     let kx = if enabled { x + w - kr - 3.0 } else { x + kr + 3.0 };
     // subtle knob shadow then the knob
@@ -2785,11 +2734,11 @@ fn draw_button_bg(buf: &mut [u32], cw: i32, ch: i32, rect: RectI, primary: bool)
     let w = (rect.right - rect.left) as f32;
     let h = (rect.bottom - rect.top) as f32;
     let (top, bot): (Rgb, Rgb) = if primary {
-        ((98, 152, 250), (62, 116, 238))
+        (ACCENT, ACCENT)
     } else {
-        ((60, 66, 78), (47, 52, 62))
+        ((48, 50, 58), (48, 50, 58))
     };
-    fill_round_rect(buf, cw, ch, x, y, w, h, 13.0, top, bot, 1.0);
+    fill_round_rect(buf, cw, ch, x, y, w, h, 8.0, top, bot, 1.0);
 }
 
 unsafe fn text_left(dc: HDC, text: &str, x: i32, y: i32, w: i32, h: i32) {
@@ -2853,9 +2802,17 @@ unsafe fn place_settings_window(hwnd: HWND) {
 }
 
 unsafe fn apply_settings_rounding(hwnd: HWND) {
-    let region = CreateRoundRectRgn(0, 0, SETTINGS_WIDTH + 1, SETTINGS_HEIGHT + 1, 18, 18);
+    let region = CreateRoundRectRgn(0, 0, SETTINGS_WIDTH + 1, SETTINGS_HEIGHT + 1, 14, 14);
     if region != null_mut() {
         SetWindowRgn(hwnd, region, 1);
+    }
+}
+
+/// Bring up settings (if hidden) so its status line can explain a problem.
+fn show_settings_window(app: &Arc<AppState>) {
+    let hwnd = settings_hwnd_from_app(app);
+    if hwnd != null_mut() && unsafe { IsWindowVisible(hwnd) } == 0 {
+        toggle_settings_window();
     }
 }
 
@@ -2932,12 +2889,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let start_text = wide_null(if recording { "Stop" } else { "Start" });
     let show_text = wide_null("Show / Hide Bubble");
-    let clear_text = wide_null("Clear");
     let quit_text = wide_null("Quit");
 
     AppendMenuW(menu, MF_STRING, IDM_START_STOP, start_text.as_ptr());
     AppendMenuW(menu, MF_STRING, IDM_SHOW_HIDE, show_text.as_ptr());
-    AppendMenuW(menu, MF_STRING, IDM_CLEAR, clear_text.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, IDM_QUIT, quit_text.as_ptr());
 
@@ -2949,66 +2904,36 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 }
 
 fn settings_close_rect() -> RectI {
-    RectI {
-        left: SETTINGS_WIDTH - 96,
-        top: 24,
-        right: SETTINGS_WIDTH - 24,
-        bottom: 56,
-    }
+    RectI { left: SETTINGS_WIDTH - 52, top: 14, right: SETTINGS_WIDTH - 16, bottom: 50 }
 }
 
 fn settings_copy_latest_rect() -> RectI {
-    RectI {
-        left: 400,
-        top: 114,
-        right: 512,
-        bottom: 146,
-    }
+    RectI { left: 238, top: 340, right: 318, bottom: 366 }
 }
 
 fn settings_clear_history_rect() -> RectI {
-    RectI {
-        left: 524,
-        top: 114,
-        right: 600,
-        bottom: 146,
-    }
+    RectI { left: 324, top: 340, right: 372, bottom: 366 }
 }
 
-/// The clickable shortcut-rebind button at the top of the Behavior card.
+/// The clickable shortcut-rebind button.
 fn settings_shortcut_rect() -> RectI {
-    RectI {
-        left: 208,
-        top: 116,
-        right: 360,
-        bottom: 150,
-    }
+    let card = SHORTCUT_CARD;
+    RectI { left: card.right - 176, top: card.top + 9, right: card.right - 12, bottom: card.bottom - 9 }
+}
+
+/// The nth full-width row of a card.
+fn card_row(card: RectI, index: usize) -> RectI {
+    let top = card.top + index as i32 * ROW_H;
+    RectI { left: card.left, top, right: card.right, bottom: top + ROW_H }
+}
+
+fn settings_model_rect(index: usize) -> RectI {
+    card_row(MODEL_CARD, index)
 }
 
 fn settings_toggle_rect(id: usize) -> RectI {
-    let index = match id {
-        SETTINGS_TOGGLE_STARTUP => 0,
-        SETTINGS_TOGGLE_PRELOAD => 1,
-        SETTINGS_TOGGLE_LIVE_TYPE => 2,
-        SETTINGS_TOGGLE_FINAL_CLIPBOARD => 3,
-        SETTINGS_TOGGLE_FINAL_PASTE => 4,
-        SETTINGS_TOGGLE_SOUNDS => 5,
-        SETTINGS_TOGGLE_WAVEFORM => 6,
-        SETTINGS_TOGGLE_BUBBLE_CLICK_SETTINGS => 7,
-        SETTINGS_TOGGLE_FLOATING_BUBBLE => 8,
-        SETTINGS_TOGGLE_TRAY_WAVEFORM => 9,
-        SETTINGS_TOGGLE_ENTER_STOPS => 10,
-        SETTINGS_TOGGLE_SILENCE_STOP => 11,
-        _ => 0,
-    };
-    // Toggles begin below the shortcut row.
-    let top = 170 + index as i32 * 49;
-    RectI {
-        left: 32,
-        top,
-        right: 360,
-        bottom: top + 44,
-    }
+    let index = TOGGLE_ORDER.iter().position(|&t| t == id).unwrap_or(0);
+    card_row(OPTIONS_CARD, index)
 }
 
 fn wide_null(text: &str) -> Vec<u16> {
@@ -3040,15 +2965,15 @@ fn ui_font() -> isize {
 }
 
 fn title_font() -> isize {
-    *TITLE_FONT.get_or_init(|| unsafe { create_font(-25, FW_SEMIBOLD as i32) })
+    *TITLE_FONT.get_or_init(|| unsafe { create_font(-20, FW_SEMIBOLD as i32) })
 }
 
 fn small_font() -> isize {
-    *SMALL_FONT.get_or_init(|| unsafe { create_font(-12, FW_NORMAL as i32) })
+    *SMALL_FONT.get_or_init(|| unsafe { create_font(-13, FW_NORMAL as i32) })
 }
 
 fn edit_bg_brush() -> isize {
-    *EDIT_BG_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(rgb(33, 37, 46)) as isize })
+    *EDIT_BG_BRUSH.get_or_init(|| unsafe { CreateSolidBrush(rgb(CARD.0, CARD.1, CARD.2)) as isize })
 }
 
 /// Build a 32x32 tray icon. While recording the equalizer bars scale with `level`
@@ -3269,8 +3194,8 @@ fn render_assets(out_dir: &str) -> Result<()> {
         let cw = SETTINGS_WIDTH;
         let ch = SETTINGS_HEIGHT;
         if let Some(mut canvas) = unsafe { Canvas::new(cw, ch) } {
-            unsafe { render_settings_canvas(&mut canvas, &settings, Some(&history), false) };
-            let rgba = settings_to_rgba(canvas.pixels(), cw as usize, ch as usize, 16.0);
+            unsafe { render_settings_canvas(&mut canvas, &settings, Some(&history), false, "Ready. Press Ctrl + Space to talk.", None) };
+            let rgba = settings_to_rgba(canvas.pixels(), cw as usize, ch as usize, 7.0);
             write_png(&dir.join("settings.png"), cw as u32, ch as u32, &rgba)?;
         }
     }
@@ -3456,4 +3381,41 @@ fn write_gif(
         encoder.write_frame(&f)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tallest bar and whether speech was noticed, for `secs` of steady sound after a
+    /// second of background noise.
+    fn meter_after_noise(noise: f32, sound: f32, secs: f32) -> (f32, bool) {
+        let mut meter = LevelMeter::default();
+        for _ in 0..100 {
+            meter.update(noise, 0.01);
+        }
+        let (mut top, mut heard) = (0.0f32, false);
+        for _ in 0..(secs * 100.0) as usize {
+            let (level, speaking) = meter.update(sound, 0.01);
+            top = top.max(level);
+            heard |= speaking;
+        }
+        (top, heard)
+    }
+
+    #[test]
+    fn quiet_and_loud_mics_both_fill_the_bars() {
+        for (noise, speech) in [(0.0003, 0.004), (0.002, 0.03), (0.005, 0.2)] {
+            let (top, heard) = meter_after_noise(noise, speech, 1.0);
+            assert!(top > 0.8 && heard, "speech {speech}: {top} {heard}");
+        }
+    }
+
+    #[test]
+    fn background_noise_stays_flat_and_silent() {
+        for noise in [0.0, 0.0005, 0.003] {
+            let (top, heard) = meter_after_noise(noise, noise, 5.0);
+            assert!(top < 0.2 && !heard, "noise {noise}: {top} {heard}");
+        }
+    }
 }
