@@ -333,12 +333,16 @@ fn install_crash_logger() {
     }));
 }
 
+/// Load and run every downloaded model, one after another like switching in settings.
 fn self_test() -> Result<()> {
-    let mut settings = load_settings();
-    use_installed_model(&mut settings);
-    let info = model_info(&settings.model);
-    Recognizer::load(info)?;
-    println!("{} loaded and ran.", info.name);
+    let installed: Vec<_> = MODELS.iter().filter(|m| m.installed_dir().is_some()).collect();
+    if installed.is_empty() {
+        return Err(anyhow!("no models downloaded"));
+    }
+    for info in installed {
+        Recognizer::load(info).with_context(|| format!("{} failed", info.name))?;
+        println!("{} loaded and ran.", info.name);
+    }
     Ok(())
 }
 

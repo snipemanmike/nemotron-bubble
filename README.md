@@ -80,6 +80,7 @@ A small Rust app built directly on the Win32 API, with no Electron and no web vi
 ```powershell
 cargo build --release            # the app
 cargo test                       # the tests
+cargo run --release -- --self-test   # load every downloaded model
 
 # Regenerate the README art (bubble.png, demo.gif, settings.png)
 cargo run --release --features assets -- --render-assets docs

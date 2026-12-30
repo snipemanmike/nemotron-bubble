@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use parakeet_rs::{
     CohereASR, ExecutionConfig, Nemotron, NemotronMode, ParakeetTDT, TranscriptMode, Transcriber,
 };
+use parakeet_rs::ort::environment::Environment;
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -190,6 +191,17 @@ fn download_root() -> Result<PathBuf> {
     Ok(dir.join("models"))
 }
 
+/// The ONNX Runtime environment. A process may only ever create one, so it is kept and
+/// shared by every model loaded.
+fn runtime() -> Result<Environment> {
+    static RUNTIME: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut runtime = RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(environment) = runtime.as_ref() {
+        return Ok(environment.clone());
+    }
+    Ok(runtime.insert(parakeet_rs::ort::init().build()?).clone())
+}
+
 enum Engine {
     Parakeet(ParakeetTDT),
     Cohere(CohereASR),
@@ -222,7 +234,7 @@ impl Recognizer {
         // Half the logical processors is roughly the number of physical cores.
         let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(2, 8));
         let config = ExecutionConfig::new()
-            .with_environment(parakeet_rs::ort::init().build()?)
+            .with_environment(runtime()?)
             .with_intra_threads(threads);
         let config = Some(config);
         let engine = match info.id {
